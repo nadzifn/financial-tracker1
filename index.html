@@ -1047,14 +1047,88 @@
     const STORAGE_KEY_INITIAL_BALANCES = 'nadzif_finance_initial_balances_v1';
     const STORAGE_KEY_SAVINGS_GOALS = 'nadzif_finance_savings_goals_v1';
 
-    // State Utama — deklarasi di sini agar tersedia saat auth callback dipanggil
+    // State Utama
     let transactions = [];
     let initialBalances = { tabungan: 0, uang_darurat: 0 };
-    let savingsGoals = [];
-    let currentViewMode = 'monthly';
-    let currentChartMode = 'expenses';
+    let savingsGoals = []; // Data Target Pembelian Impian
+    let currentViewMode = 'monthly'; // 'monthly' | 'yearly'
+    let currentChartMode = 'expenses'; // 'expenses' | 'cashflow' | 'both'
     let selectedYear = new Date().getFullYear();
     let selectedMonth = new Date().getMonth();
+
+    // Sinkronisasi opsional dengan Supabase via Vercel API (/api/finance)
+    let isApplyingRemoteSync = false;
+    let syncTimer = null;
+    const pendingSyncTypes = new Set();
+
+    function canUseRemoteSync() {
+      return window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    }
+
+    function scheduleSupabaseSync(type) {
+      if (isApplyingRemoteSync || !canUseRemoteSync()) return;
+      pendingSyncTypes.add(type);
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(flushSupabaseSync, 150);
+    }
+
+    async function flushSupabaseSync() {
+      if (!canUseRemoteSync() || pendingSyncTypes.size === 0) return;
+      const types = Array.from(pendingSyncTypes);
+      pendingSyncTypes.clear();
+      const syncType = types.length > 1 ? 'all' : types[0];
+      try {
+        await fetch('/api/finance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: syncType,
+            transactions,
+            savingsGoals,
+            initialBalances
+          })
+        });
+      } catch (err) {
+        console.warn('Supabase sync skipped:', err);
+      }
+    }
+
+    async function syncFromSupabaseOnLoad() {
+      if (!canUseRemoteSync()) return;
+      try {
+        const res = await fetch('/api/finance', { method: 'GET' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data || !data.configured) return;
+
+        if (data.hasData) {
+          isApplyingRemoteSync = true;
+          transactions = Array.isArray(data.transactions) ? data.transactions : [];
+          savingsGoals = Array.isArray(data.savingsGoals) ? data.savingsGoals : [];
+          initialBalances = data.initialBalances || { tabungan: 0, uang_darurat: 0 };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions));
+          localStorage.setItem(STORAGE_KEY_SAVINGS_GOALS, JSON.stringify(savingsGoals));
+          localStorage.setItem(STORAGE_KEY_INITIAL_BALANCES, JSON.stringify(initialBalances));
+          isApplyingRemoteSync = false;
+          populateGoalDropdownInTxModal();
+          renderApp();
+        } else if (transactions.length > 0 || savingsGoals.length > 0 || initialBalances.tabungan > 0 || initialBalances.uang_darurat > 0) {
+          await fetch('/api/finance', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              type: 'all',
+              transactions,
+              savingsGoals,
+              initialBalances
+            })
+          });
+        }
+      } catch (err) {
+        isApplyingRemoteSync = false;
+        console.warn('Supabase initial load skipped:', err);
+      }
+    }
 
     // Inisialisasi Aplikasi
     window.addEventListener('DOMContentLoaded', () => {
@@ -1067,6 +1141,7 @@
       populateCategoryFilters();
       populateGoalDropdownInTxModal();
       renderApp();
+      syncFromSupabaseOnLoad();
     });
 
     function getSelectedPeriodDefaultDate() {
@@ -1283,6 +1358,7 @@
 
     function saveInitialBalancesToStorage() {
       localStorage.setItem(STORAGE_KEY_INITIAL_BALANCES, JSON.stringify(initialBalances));
+      scheduleSupabaseSync('initial_balances');
     }
 
     function openInitialBalanceModal() {
@@ -1324,7 +1400,8 @@
           });
         }
         initialBalances = { tabungan: 0, uang_darurat: 0 };
-        saveInitialBalancesToStorage().then(() => saveTransactionsToStorage());
+        saveInitialBalancesToStorage();
+        saveTransactionsToStorage();
       } else {
         initialBalances = { tabungan, uang_darurat: darurat };
         saveInitialBalancesToStorage();
@@ -1334,19 +1411,17 @@
       renderApp();
     }
 
+    function parseLocalDate(dateStr) {
+      if (!dateStr) return new Date(NaN);
+      const parts = dateStr.split('-').map(Number);
+      if (parts.length !== 3) return new Date(dateStr);
+      return new Date(parts[0], parts[1] - 1, parts[2]);
+    }
+
     function applySavingsToCurrentMonth() {
       const dateStr = getSelectedPeriodDefaultDate();
       let daruratAmount = parseFloat(initialBalances.uang_darurat || 0);
       let tabunganAmount = parseFloat(initialBalances.tabungan || 0);
-
-      transactions.forEach(t => {
-        if (t.type === 'saving') {
-          const d = new Date(t.date);
-          if (d.getFullYear() !== selectedYear || d.getMonth() !== selectedMonth) {
-            t.date = dateStr;
-          }
-        }
-      });
 
       if (daruratAmount > 0) {
         transactions.unshift({
@@ -1386,14 +1461,8 @@
       const hasIncome = periodTx.some(t => t.type === 'income');
       const hasPeriodSavings = periodTx.some(t => t.type === 'saving');
 
-      const hasOutsideSaving = transactions.some(t => {
-        if (t.type !== 'saving') return false;
-        const d = new Date(t.date);
-        return d.getFullYear() !== selectedYear || d.getMonth() !== selectedMonth;
-      });
-
-      if (hasIncome && !hasPeriodSavings) {
-        if (initDarurat === 300000 || initTabungan === 300000 || hasOutsideSaving) {
+      if (hasIncome && !hasPeriodSavings && (initDarurat > 0 || initTabungan > 0)) {
+        if (initDarurat === 300000 || initTabungan === 300000) {
           applySavingsToCurrentMonth();
           return true;
         }
@@ -1439,7 +1508,34 @@
         if (raw) {
           savingsGoals = JSON.parse(raw);
         } else {
-          savingsGoals = [];
+          // Inisialisasi contoh realistis
+          savingsGoals = [
+            {
+              id: 'goal_laptop',
+              title: 'Laptop Kerja & Belajar Baru',
+              icon: '💻',
+              category: 'gadget',
+              targetAmount: 8000000,
+              allocatedAmount: 2500000,
+              targetDate: '2027-06-30',
+              notes: 'Laptop untuk kerja produktif & editing',
+              status: 'in_progress',
+              completedDate: null
+            },
+            {
+              id: 'goal_motor_service',
+              title: 'Service & Ganti Ban Motor',
+              icon: '🛵',
+              category: 'kendaraan',
+              targetAmount: 500000,
+              allocatedAmount: 500000,
+              targetDate: '2026-12-31',
+              notes: 'Ganti oli mesin & ban tubeless depan',
+              status: 'ready',
+              completedDate: null
+            }
+          ];
+          saveSavingsGoalsToStorage();
         }
       } catch (e) {
         savingsGoals = [];
@@ -1448,14 +1544,7 @@
 
     function saveSavingsGoalsToStorage() {
       localStorage.setItem(STORAGE_KEY_SAVINGS_GOALS, JSON.stringify(savingsGoals));
-    }
-
-    async function upsertGoal(g) {
-      // localStorage mode — tidak digunakan
-    }
-
-    async function deleteGoalFromDB(id) {
-      // localStorage mode — tidak digunakan
+      scheduleSupabaseSync('savings_goals');
     }
 
     function selectGoalIcon(icon) {
@@ -1514,7 +1603,6 @@
         status = 'ready';
       }
 
-      let goalToSave;
       if (editId) {
         const existing = savingsGoals.find(g => g.id === editId);
         if (existing) {
@@ -1528,7 +1616,6 @@
           if (existing.status !== 'completed') {
             existing.status = status;
           }
-          goalToSave = existing;
         }
       } else {
         const newGoal = {
@@ -1544,21 +1631,20 @@
           completedDate: null
         };
         savingsGoals.unshift(newGoal);
-        goalToSave = newGoal;
       }
 
-      if (goalToSave) upsertGoal(goalToSave); // simpan ke Supabase
+      saveSavingsGoalsToStorage();
       closeModal('goalModal');
       populateGoalDropdownInTxModal();
       renderApp();
     }
 
-    async function deleteGoal(goalId) {
+    function deleteGoal(goalId) {
       const g = savingsGoals.find(item => item.id === goalId);
       if (!g) return;
       if (confirm(`Hapus target impian "${g.title}"?`)) {
         savingsGoals = savingsGoals.filter(item => item.id !== goalId);
-        await deleteGoalFromDB(goalId); // hapus dari Supabase
+        saveSavingsGoalsToStorage();
         populateGoalDropdownInTxModal();
         renderApp();
       }
@@ -1615,7 +1701,7 @@
         g.status = 'ready';
       }
 
-      upsertGoal(g); // simpan ke Supabase
+      saveSavingsGoalsToStorage();
       closeModal('allocateModal');
       renderApp();
     }
@@ -1666,7 +1752,7 @@
           goalTitle: g.title
         };
         transactions.unshift(buyTx);
-        upsertTransaction(buyTx); // simpan ke Supabase
+        saveTransactionsToStorage();
       }
 
       // Update status target menjadi sudah terbeli
@@ -1674,7 +1760,7 @@
       g.completedDate = buyDate;
       g.allocatedAmount = g.targetAmount;
 
-      upsertGoal(g); // simpan ke Supabase
+      saveSavingsGoalsToStorage();
       closeModal('buyGoalModal');
       renderApp();
       alert(`🎉 Selamat! Target "${g.title}" berhasil direalisasikan dan dicatat di Riwayat Transaksi!`);
@@ -1705,7 +1791,7 @@
         : new Date(selectedYear, 11, 31, 23, 59, 59, 999);
 
       transactions.forEach(t => {
-        const txDate = new Date(t.date);
+        const txDate = parseLocalDate(t.date);
         if (txDate <= periodEndDate && t.type === 'saving') {
           if (t.category !== 'uang_darurat') {
             const isWithdraw = t.action === 'withdraw';
@@ -1897,14 +1983,7 @@
 
     function saveTransactionsToStorage() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions));
-    }
-
-    async function upsertTransaction(tx) {
-      // localStorage mode — tidak digunakan
-    }
-
-    async function deleteTransactionFromDB(id) {
-      // localStorage mode — tidak digunakan
+      scheduleSupabaseSync('transactions');
     }
 
     function saveTransaction(e) {
@@ -1944,7 +2023,7 @@
           } else if (action === 'withdraw') {
             targetGoal.allocatedAmount = Math.max(0, (targetGoal.allocatedAmount || 0) - amount);
           }
-          upsertGoal(targetGoal); // simpan ke Supabase
+          saveSavingsGoalsToStorage();
         }
       }
 
@@ -1961,22 +2040,44 @@
       };
 
       transactions.unshift(newTx);
-      upsertTransaction(newTx); // simpan ke Supabase
+      saveTransactionsToStorage();
       closeModal('transactionModal');
 
       // Reset form
       document.getElementById('transactionForm').reset();
-      document.getElementById('txDate').valueAsDate = new Date();
+      document.getElementById('txDate').value = getSelectedPeriodDefaultDate();
       document.getElementById('txAmount').value = '';
+      if (document.getElementById('txGoalId')) document.getElementById('txGoalId').value = '';
       onTypeToggle('expense');
 
       renderApp();
     }
 
-    async function deleteTransaction(id) {
+    function deleteTransaction(id) {
       if (confirm('Yakin ingin menghapus catatan transaksi ini?')) {
+        const txToDelete = transactions.find(t => t.id === id);
+        if (txToDelete && txToDelete.goalId) {
+          const targetGoal = savingsGoals.find(g => g.id === txToDelete.goalId);
+          if (targetGoal) {
+            if (txToDelete.id.startsWith('tx_buy_goal_')) {
+              targetGoal.completedDate = null;
+              targetGoal.status = (targetGoal.allocatedAmount >= targetGoal.targetAmount) ? 'ready' : 'in_progress';
+            } else if (txToDelete.type === 'saving') {
+              if (txToDelete.action === 'withdraw') {
+                targetGoal.allocatedAmount = (targetGoal.allocatedAmount || 0) + txToDelete.amount;
+              } else {
+                targetGoal.allocatedAmount = Math.max(0, (targetGoal.allocatedAmount || 0) - txToDelete.amount);
+              }
+              if (targetGoal.status !== 'completed') {
+                targetGoal.status = (targetGoal.allocatedAmount >= targetGoal.targetAmount) ? 'ready' : 'in_progress';
+              }
+            }
+            saveSavingsGoalsToStorage();
+            populateGoalDropdownInTxModal();
+          }
+        }
         transactions = transactions.filter(t => t.id !== id);
-        await deleteTransactionFromDB(id); // hapus dari Supabase
+        saveTransactionsToStorage();
         renderApp();
       }
     }
@@ -1984,7 +2085,7 @@
     // --- Filter Transaksi Sesuai Periode ---
     function getFilteredPeriodTransactions() {
       return transactions.filter(t => {
-        const d = new Date(t.date);
+        const d = parseLocalDate(t.date);
         const y = d.getFullYear();
         const m = d.getMonth();
         if (currentViewMode === 'monthly') {
@@ -2049,7 +2150,7 @@
       let cumulativeDarurat = initDarurat;
 
       transactions.forEach(t => {
-        const txDate = new Date(t.date);
+        const txDate = parseLocalDate(t.date);
         if (txDate <= periodEndDate) {
           if (t.type === 'saving') {
             const isWithdraw = t.action === 'withdraw';
@@ -2389,7 +2490,7 @@
       const monthlyData = Array.from({ length: 12 }, () => ({ income: 0, expense: 0 }));
 
       transactions.forEach(t => {
-        const d = new Date(t.date);
+        const d = parseLocalDate(t.date);
         if (d.getFullYear() === selectedYear) {
           const m = d.getMonth();
           if (t.type === 'income') monthlyData[m].income += t.amount;
@@ -2645,27 +2746,27 @@
       const file = e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = async function(event) {
+      reader.onload = function(event) {
         try {
           const imported = JSON.parse(event.target.result);
           if (imported && imported.transactions && Array.isArray(imported.transactions)) {
             transactions = imported.transactions;
             if (imported.initialBalances) {
               initialBalances = imported.initialBalances;
-              await saveInitialBalancesToStorage();
+              saveInitialBalancesToStorage();
             }
             if (imported.savingsGoals && Array.isArray(imported.savingsGoals)) {
               savingsGoals = imported.savingsGoals;
-              for (const g of savingsGoals) await upsertGoal(g);
+              saveSavingsGoalsToStorage();
             }
-            for (const tx of transactions) await upsertTransaction(tx);
+            saveTransactionsToStorage();
             populateGoalDropdownInTxModal();
             renderApp();
             closeModal('backupModal');
             alert('Data transaksi, saldo & target impian berhasil dipulihkan!');
           } else if (Array.isArray(imported)) {
             transactions = imported;
-            for (const tx of transactions) await upsertTransaction(tx);
+            saveTransactionsToStorage();
             renderApp();
             closeModal('backupModal');
             alert('Data transaksi berhasil dipulihkan!');
@@ -2704,16 +2805,14 @@
       a.remove();
     }
 
-    async function resetAllData() {
+    function resetAllData() {
       if (confirm('APAKAH ANDA YAKIN? Semua catatan keuangan, saldo simpanan, dan target impian akan dihapus permanen!')) {
-        if (!currentUser) return;
-        // Hapus semua dari Supabase
-        await supabase.from('transactions').delete().eq('user_id', currentUser.id);
-        await supabase.from('savings_goals').delete().eq('user_id', currentUser.id);
-        await supabase.from('initial_balances').upsert({ user_id: currentUser.id, tabungan: 0, uang_darurat: 0 }, { onConflict: 'user_id' });
         transactions = [];
         initialBalances = { tabungan: 0, uang_darurat: 0 };
         savingsGoals = [];
+        saveTransactionsToStorage();
+        saveInitialBalancesToStorage();
+        saveSavingsGoalsToStorage();
         populateGoalDropdownInTxModal();
         renderApp();
         closeModal('backupModal');
@@ -2731,7 +2830,7 @@
       const m = String(now.getMonth() + 1).padStart(2, '0');
 
       initialBalances = { tabungan: 2500000, uang_darurat: 1500000 };
-      await saveInitialBalancesToStorage();
+      saveInitialBalancesToStorage();
 
       // Sample Wishlist Goals
       savingsGoals = [
@@ -2760,7 +2859,7 @@
           completedDate: null
         }
       ];
-      for (const g of savingsGoals) await upsertGoal(g); // simpan sample goals ke Supabase
+      saveSavingsGoalsToStorage();
 
       const sample = [
         // Bulan Berjalan
@@ -2811,7 +2910,7 @@
       }
 
       transactions = sample;
-      for (const tx of transactions) await upsertTransaction(tx); // simpan ke Supabase
+      saveTransactionsToStorage();
       populateGoalDropdownInTxModal();
       renderApp();
     }

@@ -1,0 +1,10 @@
+{
+  "name": "nadzif-finance-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Nadzif Finance Tracker - Personal Finance & Savings Goals with Vercel + Supabase",
+  "type": "module",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0"
+  }
+}
