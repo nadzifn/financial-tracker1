@@ -1058,11 +1058,21 @@
 
     // Sinkronisasi opsional dengan Supabase via Vercel API (/api/finance)
     let isApplyingRemoteSync = false;
+    let isSyncingToServer = false;
     let syncTimer = null;
+    let remotePollTimer = null;
     const pendingSyncTypes = new Set();
 
     function canUseRemoteSync() {
       return window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    }
+
+    function getStateSnapshot() {
+      return JSON.stringify({
+        transactions,
+        savingsGoals,
+        initialBalances
+      });
     }
 
     function scheduleSupabaseSync(type) {
@@ -1074,13 +1084,19 @@
 
     async function flushSupabaseSync() {
       if (!canUseRemoteSync() || pendingSyncTypes.size === 0) return;
+      if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
       const types = Array.from(pendingSyncTypes);
       pendingSyncTypes.clear();
       const syncType = types.length > 1 ? 'all' : types[0];
+      isSyncingToServer = true;
       try {
         await fetch('/api/finance', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
           body: JSON.stringify({
             type: syncType,
             transactions,
@@ -1090,29 +1106,49 @@
         });
       } catch (err) {
         console.warn('Supabase sync skipped:', err);
+      } finally {
+        isSyncingToServer = false;
       }
     }
 
-    async function syncFromSupabaseOnLoad() {
-      if (!canUseRemoteSync()) return;
+    async function pullFromSupabase(isInitial = false) {
+      if (!canUseRemoteSync() || isApplyingRemoteSync || isSyncingToServer || pendingSyncTypes.size > 0) return;
       try {
-        const res = await fetch('/api/finance', { method: 'GET' });
+        const res = await fetch('/api/finance?t=' + Date.now(), {
+          method: 'GET',
+          cache: 'no-store'
+        });
         if (!res.ok) return;
         const data = await res.json();
         if (!data || !data.configured) return;
 
+        // Cek ulang setelah await agar tidak menimpa edit lokal yang baru terjadi
+        if (isSyncingToServer || pendingSyncTypes.size > 0) return;
+
         if (data.hasData) {
-          isApplyingRemoteSync = true;
-          transactions = Array.isArray(data.transactions) ? data.transactions : [];
-          savingsGoals = Array.isArray(data.savingsGoals) ? data.savingsGoals : [];
-          initialBalances = data.initialBalances || { tabungan: 0, uang_darurat: 0 };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions));
-          localStorage.setItem(STORAGE_KEY_SAVINGS_GOALS, JSON.stringify(savingsGoals));
-          localStorage.setItem(STORAGE_KEY_INITIAL_BALANCES, JSON.stringify(initialBalances));
-          isApplyingRemoteSync = false;
-          populateGoalDropdownInTxModal();
-          renderApp();
-        } else if (transactions.length > 0 || savingsGoals.length > 0 || initialBalances.tabungan > 0 || initialBalances.uang_darurat > 0) {
+          const nextTransactions = Array.isArray(data.transactions) ? data.transactions : [];
+          const nextSavingsGoals = Array.isArray(data.savingsGoals) ? data.savingsGoals : [];
+          const nextInitialBalances = data.initialBalances || { tabungan: 0, uang_darurat: 0 };
+
+          const remoteSnapshot = JSON.stringify({
+            transactions: nextTransactions,
+            savingsGoals: nextSavingsGoals,
+            initialBalances: nextInitialBalances
+          });
+
+          if (remoteSnapshot !== getStateSnapshot()) {
+            isApplyingRemoteSync = true;
+            transactions = nextTransactions;
+            savingsGoals = nextSavingsGoals;
+            initialBalances = nextInitialBalances;
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions));
+            localStorage.setItem(STORAGE_KEY_SAVINGS_GOALS, JSON.stringify(savingsGoals));
+            localStorage.setItem(STORAGE_KEY_INITIAL_BALANCES, JSON.stringify(initialBalances));
+            isApplyingRemoteSync = false;
+            populateGoalDropdownInTxModal();
+            renderApp();
+          }
+        } else if (isInitial && (transactions.length > 0 || savingsGoals.length > 0 || initialBalances.tabungan > 0 || initialBalances.uang_darurat > 0)) {
           await fetch('/api/finance', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1126,8 +1162,26 @@
         }
       } catch (err) {
         isApplyingRemoteSync = false;
-        console.warn('Supabase initial load skipped:', err);
+        console.warn('Supabase sync check skipped:', err);
       }
+    }
+
+    function startCrossDeviceSync() {
+      if (!canUseRemoteSync()) return;
+      pullFromSupabase(true);
+      if (!remotePollTimer) {
+        remotePollTimer = setInterval(() => {
+          if (!document.hidden) pullFromSupabase(false);
+        }, 5000);
+      }
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          flushSupabaseSync();
+        } else {
+          pullFromSupabase(false);
+        }
+      });
+      window.addEventListener('focus', () => pullFromSupabase(false));
     }
 
     // Inisialisasi Aplikasi
@@ -1141,7 +1195,7 @@
       populateCategoryFilters();
       populateGoalDropdownInTxModal();
       renderApp();
-      syncFromSupabaseOnLoad();
+      startCrossDeviceSync();
     });
 
     function getSelectedPeriodDefaultDate() {

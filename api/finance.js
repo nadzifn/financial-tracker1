@@ -118,6 +118,9 @@ async function syncInitialBalances(supabase, initialBalances) {
 }
 
 export default async function handler(req, res) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+
   const supabase = getSupabaseClient();
   if (!supabase) {
     return res.status(200).json({
